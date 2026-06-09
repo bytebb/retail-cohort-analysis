@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
-E-commerce аналитика: очистка, EDA, когортный retention и RFM-сегментация.
-Датасет: Online Retail II (UCI) — UK online retailer, 2009-2011.
+E-commerce аналитика: очистка, EDA, когортная активность и RFM-сегментация.
+Датасет: Online Retail II (UCI) — UK online retailer, 2009–2011.
 
 Запуск:  .venv/bin/python src/analysis.py
 Результаты: outputs/ (графики PNG + агрегаты CSV для дашборда), data/clean.csv (для SQL-части).
+
+RFM-скоры считаются методом, эквивалентным SQL NTILE(5) (см. ntile()), чтобы Python- и
+SQL-реализации давали идентичные сегменты. Сверка: src/reconcile.py.
 """
 import os
+import sys
 import matplotlib
 matplotlib.use("Agg")  # без GUI
 import matplotlib.pyplot as plt
@@ -19,16 +23,31 @@ OUT = os.path.join(HERE, "outputs")
 os.makedirs(OUT, exist_ok=True)
 RAW = os.path.join(DATA, "online_retail_II.xlsx")
 CLEAN_CSV = os.path.join(DATA, "clean.csv")
+DATASET_URL = "https://archive.ics.uci.edu/static/public/502/online+retail+ii.zip"
+
+# Нетоварные StockCode (доставка, ручные корректировки, тесты, банк. сборы) — не merchandise.
+# Исключаем, чтобы EDA «топ-товаров» и Monetary отражали реальные продажи. SP1002 — настоящий товар.
+NON_PRODUCT_CODES = {
+    "M", "POST", "DOT", "C2", "D", "PADS",
+    "ADJUST", "ADJUST2", "BANK CHARGES", "TEST001", "TEST002",
+}
 
 
 # ---------------------------------------------------------------------------
 # 1. Загрузка и очистка
 # ---------------------------------------------------------------------------
 def load_and_clean():
+    os.makedirs(DATA, exist_ok=True)
     if os.path.exists(CLEAN_CSV):
         df = pd.read_csv(CLEAN_CSV, parse_dates=["InvoiceDate"])
         print(f"[clean] из кэша: {len(df):,} строк")
         return df
+
+    if not os.path.exists(RAW):
+        sys.exit(
+            f"Не найден датасет: {RAW}\n"
+            f"Скачайте Online Retail II (UCI) и положите xlsx в data/:\n  {DATASET_URL}"
+        )
 
     print("[load] читаю xlsx (оба листа)…")
     sheets = pd.read_excel(RAW, sheet_name=None)  # dict листов
@@ -37,9 +56,13 @@ def load_and_clean():
     n0 = len(df)
 
     df = df[df["CustomerID"].notna()]                                   # без клиента — не нужен
-    df = df[~df["Invoice"].astype(str).str.startswith("C")]             # отмены заказов
-    df = df[(df["Quantity"] > 0) & (df["Price"] > 0)]                   # возвраты/ошибки
-    df = df.dropna(subset=["InvoiceDate"]).drop_duplicates()
+    df = df[~df["Invoice"].astype(str).str.startswith("C")]             # отмены/возвраты
+    df = df[(df["Quantity"] > 0) & (df["Price"] > 0)]                   # ошибки/бесплатные позиции
+    df = df[~df["StockCode"].astype(str).str.upper().isin(NON_PRODUCT_CODES)]  # сервис/корректировки
+    df = df.dropna(subset=["InvoiceDate"])
+    # ВАЖНО: не делаем full-row drop_duplicates — в данных нет line-item ID, и повторные
+    # строки одной позиции в инвойсе (частый случай в этом экспорте) — легитимные сканы,
+    # а не дубли. Полнострочный дедуп удалил бы ~26k реальных строк (£0.37 млн).
     df["CustomerID"] = df["CustomerID"].astype(int)
     df["Revenue"] = df["Quantity"] * df["Price"]
 
@@ -59,8 +82,18 @@ def eda(df):
     monthly["InvoiceDate"] = monthly["InvoiceDate"].dt.to_period("M").astype(str)
     monthly.to_csv(f"{OUT}/monthly_revenue.csv", index=False)
 
+    # последний месяц неполный (данные обрываются 2011-12-09) — помечаем, чтобы провал не читался как тренд
+    last_full = len(monthly) - 1
     plt.figure(figsize=(11, 4))
-    plt.plot(monthly["InvoiceDate"], monthly["Revenue"] / 1e6, marker="o")
+    plt.plot(monthly["InvoiceDate"][:last_full + 1], monthly["Revenue"][:last_full + 1] / 1e6,
+             marker="o", color="#14708a")
+    plt.plot(monthly["InvoiceDate"].iloc[last_full], monthly["Revenue"].iloc[last_full] / 1e6,
+             marker="o", color="#c0392b")
+    plt.annotate("неполный\n(до 09.12.2011)",
+                 xy=(last_full, monthly["Revenue"].iloc[last_full] / 1e6),
+                 xytext=(last_full - 3.2, monthly["Revenue"].iloc[last_full] / 1e6 + 0.25),
+                 fontsize=8, color="#c0392b",
+                 arrowprops=dict(arrowstyle="->", color="#c0392b"))
     plt.title("Выручка по месяцам (млн £)"); plt.xticks(rotation=45, ha="right")
     plt.tight_layout(); plt.savefig(f"{OUT}/monthly_revenue.png", dpi=150); plt.close()
 
@@ -76,7 +109,7 @@ def eda(df):
 
 
 # ---------------------------------------------------------------------------
-# 3. Когортный retention-анализ
+# 3. Когортный анализ — повторная активность по месяцам
 # ---------------------------------------------------------------------------
 def cohort_analysis(df):
     d = df.copy()
@@ -89,45 +122,48 @@ def cohort_analysis(df):
     grp = (d.groupby(["cohort_month", "cohort_index"])["CustomerID"]
              .nunique().reset_index())
     pivot = grp.pivot(index="cohort_month", columns="cohort_index", values="CustomerID")
-    retention = pivot.divide(pivot[0], axis=0)
+    # доля клиентов когорты, активных в месяц N (повторная активность, не «классический» retention)
+    activity = pivot.divide(pivot[0], axis=0)
 
     # экспорт (long-формат для дашборда)
-    long = retention.reset_index().melt(id_vars="cohort_month",
-                                        var_name="month_index", value_name="retention")
+    long = activity.reset_index().melt(id_vars="cohort_month",
+                                       var_name="month_index", value_name="active_rate")
     long["cohort_month"] = long["cohort_month"].astype(str)
-    long = long.dropna(subset=["retention"])
+    long = long.dropna(subset=["active_rate"])
     long.to_csv(f"{OUT}/cohort_retention.csv", index=False)
 
     # heatmap
     plt.figure(figsize=(12, 8))
-    data = retention.values.astype(float)
+    data = activity.values.astype(float)
     plt.imshow(data, aspect="auto", cmap="YlGnBu", vmin=0, vmax=0.5)
-    plt.colorbar(label="Retention")
-    plt.yticks(range(len(retention.index)), [str(p) for p in retention.index])
-    plt.xticks(range(retention.shape[1]), retention.columns)
+    plt.colorbar(label="Доля активных")
+    plt.yticks(range(len(activity.index)), [str(p) for p in activity.index])
+    plt.xticks(range(activity.shape[1]), activity.columns)
     plt.xlabel("Месяцев с первой покупки"); plt.ylabel("Когорта (месяц первой покупки)")
-    plt.title("Когортный retention")
+    plt.title("Повторная активность по когортам (%)\n(поздние когорты право-цензурированы — короткое окно наблюдения)")
     for i in range(data.shape[0]):
         for j in range(data.shape[1]):
             if not np.isnan(data[i, j]):
                 plt.text(j, i, f"{data[i, j]*100:.0f}", ha="center", va="center", fontsize=6)
     plt.tight_layout(); plt.savefig(f"{OUT}/cohort_retention.png", dpi=150); plt.close()
 
-    m1 = retention[1].mean()
-    return retention, m1
+    m1 = activity[1].mean()
+    return activity, m1
 
 
 # ---------------------------------------------------------------------------
 # 4. RFM-сегментация
 # ---------------------------------------------------------------------------
+# Порядок важен: специфичные правила раньше общих (first-match-wins). Все 7 сегментов достижимы.
+# Идентичный порядок продублирован в sql/cohort_rfm.sql (CASE), чтобы реализации совпадали.
 SEGMENT_MAP = [
-    ("Champions",        lambda r, f: r >= 4 and f >= 4),
-    ("Loyal",            lambda r, f: r >= 3 and f >= 3),
-    ("Potential",        lambda r, f: r >= 4 and f <= 2),
-    ("New",              lambda r, f: r >= 4 and f == 1),
-    ("At Risk",          lambda r, f: r <= 2 and f >= 3),
-    ("Can't Lose",       lambda r, f: r <= 2 and f >= 4),
-    ("Hibernating",      lambda r, f: r <= 2 and f <= 2),
+    ("Champions",   lambda r, f: r >= 4 and f >= 4),
+    ("Loyal",       lambda r, f: r >= 3 and f >= 3),
+    ("New",         lambda r, f: r >= 4 and f == 1),
+    ("Potential",   lambda r, f: r >= 4 and f <= 2),
+    ("Can't Lose",  lambda r, f: r <= 2 and f >= 4),
+    ("At Risk",     lambda r, f: r <= 2 and f >= 3),
+    ("Hibernating", lambda r, f: r <= 2 and f <= 2),
 ]
 
 
@@ -138,6 +174,23 @@ def assign_segment(r, f):
     return "Others"
 
 
+def ntile(frame, by, ascending, n=5):
+    """Воспроизводит SQL NTILE(n): сортируем по (by, CustomerID), делим на n групп
+    равного размера (первые `остаток` групп на 1 крупнее — как в SQLite), нумеруем 1..n.
+    Детерминированный tie-break по CustomerID => идентично оконной функции в SQL."""
+    order = frame.sort_values([by, "CustomerID"], ascending=[ascending, True],
+                              kind="mergesort").index
+    N = len(order)
+    base, rem = divmod(N, n)
+    scores = np.empty(N, dtype=int)
+    pos = 0
+    for g in range(n):
+        size = base + (1 if g < rem else 0)
+        scores[pos:pos + size] = g + 1
+        pos += size
+    return pd.Series(scores, index=order)
+
+
 def rfm_analysis(df):
     snapshot = df["InvoiceDate"].max() + pd.Timedelta(days=1)
     rfm = df.groupby("CustomerID").agg(
@@ -146,10 +199,11 @@ def rfm_analysis(df):
         Monetary=("Revenue", "sum"),
     ).reset_index()
 
-    # скоры 1..5 (R: меньше recency = лучше; rank перед qcut, чтобы избежать дублей границ)
-    rfm["R"] = pd.qcut(rfm["Recency"], 5, labels=[5, 4, 3, 2, 1]).astype(int)
-    rfm["F"] = pd.qcut(rfm["Frequency"].rank(method="first"), 5, labels=[1, 2, 3, 4, 5]).astype(int)
-    rfm["M"] = pd.qcut(rfm["Monetary"].rank(method="first"), 5, labels=[1, 2, 3, 4, 5]).astype(int)
+    # скоры 1..5 (NTILE-эквивалент). R: меньше recency (свежее) -> выше балл.
+    rfm["R"] = ntile(rfm, "Recency", ascending=False)   # высокая recency -> группа 1 (хуже)
+    rfm["F"] = ntile(rfm, "Frequency", ascending=True)  # низкая частота -> 1
+    rfm["M"] = ntile(rfm, "Monetary", ascending=True)   # M — value-tier (в сегментацию не входит)
+    # сегмент определяется по R и F (классическая RF-матрица); M отчитывается как уровень ценности
     rfm["Segment"] = rfm.apply(lambda x: assign_segment(x["R"], x["F"]), axis=1)
     rfm.to_csv(f"{OUT}/rfm_customers.csv", index=False)
 
@@ -167,24 +221,29 @@ def rfm_analysis(df):
     plt.barh(s["Segment"], s["customers"], color="#14708a")
     plt.title("Клиенты по RFM-сегментам"); plt.xlabel("Клиентов")
     plt.tight_layout(); plt.savefig(f"{OUT}/rfm_segments.png", dpi=150); plt.close()
-    return summary
+    return summary, rfm
 
 
 # ---------------------------------------------------------------------------
 def main():
     df = load_and_clean()
     monthly = eda(df)
-    retention, m1 = cohort_analysis(df)
-    summary = rfm_analysis(df)
+    activity, m1 = cohort_analysis(df)
+    summary, rfm = rfm_analysis(df)
 
+    total_rev = df["Revenue"].sum()
+    n_cust = df["CustomerID"].nunique()
+    rep = df.groupby("CustomerID")["Invoice"].nunique()
     print("\n=== КЛЮЧЕВЫЕ ВЫВОДЫ ===")
-    print(f"• Выручка всего: £{df['Revenue'].sum()/1e6:.1f} млн, клиентов: {df['CustomerID'].nunique():,}")
-    print(f"• Средний retention 1-го месяца: {m1*100:.1f}%")
-    rep = df.groupby('CustomerID')['Invoice'].nunique()
+    print(f"• Выручка всего: £{total_rev/1e6:.2f} млн, клиентов: {n_cust:,}")
+    print(f"• Средняя повторная активность 1-го месяца: {m1*100:.1f}%")
     print(f"• Доля повторных покупателей (>1 заказа): {(rep>1).mean()*100:.1f}%")
-    top_seg = summary.iloc[0]
-    print(f"• Топ-сегмент по выручке: {top_seg['Segment']} "
-          f"({int(top_seg['customers'])} клиентов, £{top_seg['total_revenue']/1e6:.2f} млн)")
+    print("\n  Сегменты (customers / доля клиентов / выручка / доля выручки):")
+    for _, row in summary.iterrows():
+        print(f"   {row['Segment']:<12} {int(row['customers']):>5} "
+              f"({row['customers']/n_cust*100:>4.1f}%)  "
+              f"£{row['total_revenue']/1e6:>6.2f}M ({row['total_revenue']/total_rev*100:>4.1f}%)  "
+              f"avg_rec {row['avg_recency']:>5.0f}d  avg_freq {row['avg_frequency']:.1f}")
     print(f"\nГрафики и CSV сохранены в outputs/. Чистые данные: data/clean.csv")
 
 
